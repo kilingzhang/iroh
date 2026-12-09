@@ -32,7 +32,7 @@ use std::{
     net::IpAddr,
     pin::{Pin, pin},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -150,6 +150,9 @@ struct ActiveRelayActor {
     /// The home relay server needs to maintain it's connection to the relay server, even if
     /// the relay actor is otherwise idle.
     is_home_relay: bool,
+    /// Kong: the relays this endpoint holds like its home relay (see
+    /// [`HeldRelays`]); a held relay's actor keeps its connection while idle.
+    held: HeldRelays,
     /// When this expires the actor has been idle and should shut down.
     ///
     /// Unless it is managing the home relay connection.  Inactivity is only tracked on the
@@ -204,6 +207,7 @@ struct ActiveRelayActorOptions {
     stop_token: CancellationToken,
     metrics: Arc<SocketMetrics>,
     my_relay: HomeRelayWatch,
+    held: HeldRelays,
 }
 
 /// Configuration needed to create a connection to a relay server.
@@ -276,6 +280,7 @@ impl ActiveRelayActor {
             stop_token,
             metrics,
             my_relay,
+            held,
         } = opts;
         let relay_client_builder = Self::create_relay_builder(url.clone(), connection_opts);
         ActiveRelayActor {
@@ -286,6 +291,7 @@ impl ActiveRelayActor {
             url,
             relay_client_builder,
             is_home_relay: false,
+            held,
             inactive_timeout: Box::pin(time::sleep(RELAY_INACTIVE_CLEANUP_TIME)),
             stop_token,
             metrics,
@@ -335,10 +341,7 @@ impl ActiveRelayActor {
             debug!("{err:#}");
             let was_established = matches!(err, RelayConnectionError::Established { .. });
             let last_failure = Some(Arc::new(RelayConnectionFailure::new(err)));
-            self.my_relay.set_status(
-                &self.url,
-                RelayConnectionState::Disconnected { last_failure },
-            );
+            self.set_status(RelayConnectionState::Disconnected { last_failure });
             if !was_established {
                 // If dialing failed, or if the relay connection failed before we received a pong,
                 // we wait an exponentially increasing time until we attempt to reconnect again.
@@ -399,7 +402,7 @@ impl ActiveRelayActor {
                     };
                     self.handle_msg_while_disconnected(msg);
                 }
-                _ = &mut self.inactive_timeout, if !self.is_home_relay => {
+                _ = &mut self.inactive_timeout, if !self.stays_connected() => {
                     debug!(?RELAY_INACTIVE_CLEANUP_TIME, "Inactive, exiting.");
                     return false;
                 }
@@ -442,8 +445,7 @@ impl ActiveRelayActor {
     /// be retried with a backoff.
     #[allow(clippy::result_large_err)]
     async fn run_once(&mut self) -> Result<(), RelayConnectionError> {
-        self.my_relay
-            .set_status(&self.url, RelayConnectionState::Connecting);
+        self.set_status(RelayConnectionState::Connecting);
         let client = match self.run_dialing().instrument(info_span!("dialing")).await {
             Some(Ok(client)) => client,
             Some(Err(err)) => {
@@ -452,8 +454,7 @@ impl ActiveRelayActor {
             }
             None => return Ok(()),
         };
-        self.my_relay
-            .set_status(&self.url, RelayConnectionState::Connected);
+        self.set_status(RelayConnectionState::Connected);
         self.metrics.relay_conns_success.inc();
         let res = self
             .run_connected(client)
@@ -461,6 +462,19 @@ impl ActiveRelayActor {
             .await;
         self.metrics.relay_conns_closed.inc();
         res
+    }
+
+    /// Publishes this relay's connection state, as the home relay's and as a
+    /// held relay's.
+    fn set_status(&self, state: RelayConnectionState) {
+        self.held.set_status(&self.url, state.clone());
+        self.my_relay.set_status(&self.url, state);
+    }
+
+    /// Whether this actor keeps its connection while idle: the home relay
+    /// and every held relay do.
+    fn stays_connected(&self) -> bool {
+        self.is_home_relay || self.held.contains(&self.url)
     }
 
     fn reset_inactive_timeout(&mut self) {
@@ -545,7 +559,7 @@ impl ActiveRelayActor {
                         }
                     }
                 }
-                _ = &mut self.inactive_timeout, if !self.is_home_relay => {
+                _ = &mut self.inactive_timeout, if !self.stays_connected() => {
                     debug!(?RELAY_INACTIVE_CLEANUP_TIME, "Inactive, exiting.");
                     break None;
                 }
@@ -720,7 +734,7 @@ impl ActiveRelayActor {
                         Err(err) => break Err(e!(RunError::ClientStreamRead, err)),
                     }
                 }
-                _ = &mut self.inactive_timeout, if !self.is_home_relay => {
+                _ = &mut self.inactive_timeout, if !self.stays_connected() => {
                     debug!("Inactive for {RELAY_INACTIVE_CLEANUP_TIME:?}, exiting (running).");
                     break Ok(());
                 }
@@ -894,7 +908,7 @@ impl ActiveRelayActor {
                         Err(err) => break Err(e!(RunError::ClientStreamRead, err)),
                     }
                 }
-                _ = &mut self.inactive_timeout, if !self.is_home_relay => {
+                _ = &mut self.inactive_timeout, if !self.stays_connected() => {
                     debug!("Inactive for {RELAY_INACTIVE_CLEANUP_TIME:?}, exiting (sending).");
                     break Ok(());
                 }
@@ -994,6 +1008,56 @@ pub(crate) struct Config {
     /// Per-relay configuration. Consulted when starting a connection to
     /// look up the auth token and any future per-relay options.
     pub relay_map: RelayMap,
+    /// Kong: the relays held like the home relay.
+    pub held: HeldRelays,
+}
+
+/// Kong: the relays an endpoint holds like its home relay. It connects to
+/// each when it starts, keeps each connection while idle, and connects again
+/// whenever one is lost, so other devices can reach it through every one of
+/// them, not only through its home relay. See `KONG-PATCHES.md`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HeldRelays {
+    urls: Arc<BTreeSet<RelayUrl>>,
+    status: Arc<Mutex<BTreeMap<RelayUrl, RelayConnectionState>>>,
+}
+
+impl HeldRelays {
+    pub(crate) fn new(urls: impl IntoIterator<Item = RelayUrl>) -> Self {
+        let urls: BTreeSet<RelayUrl> = urls.into_iter().collect();
+        let status = urls
+            .iter()
+            .map(|u| (u.clone(), RelayConnectionState::Connecting))
+            .collect();
+        Self {
+            urls: Arc::new(urls),
+            status: Arc::new(Mutex::new(status)),
+        }
+    }
+
+    fn contains(&self, url: &RelayUrl) -> bool {
+        self.urls.contains(url)
+    }
+
+    fn urls(&self) -> impl Iterator<Item = &RelayUrl> {
+        self.urls.iter()
+    }
+
+    fn set_status(&self, url: &RelayUrl, state: RelayConnectionState) {
+        if self.contains(url) {
+            self.status.lock().expect("poisoned").insert(url.clone(), state);
+        }
+    }
+
+    /// The connection state of every held relay.
+    pub(crate) fn statuses(&self) -> Vec<RelayStatus> {
+        self.status
+            .lock()
+            .expect("poisoned")
+            .iter()
+            .map(|(url, state)| RelayStatus::new(url.clone(), state.clone()))
+            .collect()
+    }
 }
 
 /// Connection state of the home relay.
@@ -1183,6 +1247,7 @@ impl RelayActor {
         // When this future is present, it is sending pending datagrams to an
         // ActiveRelayActor.  We can not process further datagrams during this time.
         let mut datagram_send_fut = std::pin::pin!(MaybeFuture::None);
+        self.hold_relays();
 
         loop {
             tokio::select! {
@@ -1419,6 +1484,7 @@ impl RelayActor {
             stop_token: self.cancel_token.child_token(),
             metrics: self.config.metrics.clone(),
             my_relay: self.config.my_relay.clone(),
+            held: self.config.held.clone(),
         };
         let actor = ActiveRelayActor::new(opts);
         self.active_relay_tasks.spawn(
@@ -1489,7 +1555,16 @@ impl RelayActor {
         if let Some(status) = self.config.my_relay.get() {
             self.active_relay_handle(status.url().clone());
         }
+        self.hold_relays();
         self.log_active_relay();
+    }
+
+    /// Kong: makes sure every held relay has its [`ActiveRelayActor`].
+    fn hold_relays(&mut self) {
+        let held: Vec<RelayUrl> = self.config.held.urls().cloned().collect();
+        for url in held {
+            self.active_relay_handle(url);
+        }
     }
 
     /// Stops all [`ActiveRelayActor`]s and awaits for them to finish.
@@ -1587,6 +1662,7 @@ mod tests {
         let (relay_datagram_recv_queue, _recv_rx) = mpsc::channel(1);
         let config = Config {
             my_relay: Default::default(),
+            held: Default::default(),
             secret_key: SecretKey::from_bytes(&[0u8; 32]),
             dns_resolver: DnsResolver::new(),
             proxy_url: None,
@@ -1642,6 +1718,7 @@ mod tests {
             stop_token,
             metrics,
             my_relay: Default::default(),
+            held: Default::default(),
         };
         let task = tokio::spawn(ActiveRelayActor::new(opts).run().instrument(span));
         AbortOnDropHandle::new(task)
@@ -1754,6 +1831,7 @@ mod tests {
         let (datagram_recv_tx, datagram_recv_rx) = mpsc::channel(16);
         let config = Config {
             my_relay: Default::default(),
+            held: Default::default(),
             secret_key: SecretKey::from_bytes(&[1u8; 32]),
             dns_resolver: DnsResolver::new(),
             proxy_url: None,
@@ -2172,6 +2250,7 @@ mod tests {
             stop_token: CancellationToken::new(),
             metrics: Default::default(),
             my_relay: Default::default(),
+            held: Default::default(),
         };
         let mut actor = ActiveRelayActor::new(opts);
 

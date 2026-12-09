@@ -158,6 +158,7 @@ pub struct Builder {
     configured_addrs: BTreeSet<SocketAddr>,
     #[cfg(not(wasm_browser))]
     direct_interfaces: Option<Arc<dyn DirectInterfaces>>,
+    held_relays: Vec<RelayUrl>,
 }
 
 impl From<RelayMode> for Option<TransportConfig> {
@@ -228,6 +229,7 @@ impl Builder {
             configured_addrs: Default::default(),
             #[cfg(not(wasm_browser))]
             direct_interfaces: None,
+            held_relays: Vec::new(),
         }
     }
 
@@ -296,6 +298,7 @@ impl Builder {
             configured_addrs: self.configured_addrs,
             #[cfg(not(wasm_browser))]
             direct_interfaces: self.direct_interfaces,
+            held_relays: self.held_relays,
         };
 
         let inner = socket::EndpointInner::bind(sock_opts)
@@ -513,6 +516,15 @@ impl Builder {
             }
         }
         Ok(self)
+    }
+
+    /// Kong patch: relays this endpoint holds like its home relay. It connects
+    /// to each when it starts, keeps each connection while idle and connects
+    /// again whenever one is lost, so other devices can reach it through
+    /// every one of them. Each must be in the relay map.
+    pub fn hold_relays(mut self, urls: impl IntoIterator<Item = RelayUrl>) -> Self {
+        self.held_relays = urls.into_iter().collect();
+        self
     }
 
     /// Kong patch: keeps the direct sockets on the physical interfaces
@@ -1426,6 +1438,12 @@ impl Endpoint {
     /// [`Self::closed`].
     pub fn home_relay_status(&self) -> impl Watcher<Value = Vec<RelayStatus>> + use<> {
         self.inner.home_relay_status()
+    }
+
+    /// Kong patch: the connection state of every relay held with
+    /// [`Builder::hold_relays`].
+    pub fn held_relay_status(&self) -> Vec<RelayStatus> {
+        self.inner.held_relay_status()
     }
 
     /// Returns a [`Watcher`] for any net report runs from this [`Endpoint`].
@@ -2824,6 +2842,81 @@ mod tests {
             ConnectionError::ApplicationClosed(ApplicationClose { .. })
         ));
 
+        Ok(())
+    }
+
+    /// Kong patch 9: an endpoint holds every relay it is given, so a device
+    /// reaches it through a relay that is not its home relay.
+    #[tokio::test]
+    #[traced_test]
+    async fn held_relay_reaches_an_endpoint_off_its_home_relay() -> Result {
+        let (relay_map_a, relay_a, _guard_a) = run_relay_server().await?;
+        let (relay_map_b, relay_b, _guard_b) = run_relay_server().await?;
+        let both = relay_map_a.clone();
+        both.extend(&relay_map_b);
+        let server = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(both))
+            .hold_relays([relay_a.clone(), relay_b.clone()])
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .bind()
+            .await?;
+        server.online().await;
+        let home = server.addr().relay_urls().next().cloned().expect("home relay");
+        let (other, other_map) = if home == relay_a {
+            (relay_b.clone(), relay_map_b)
+        } else {
+            (relay_a.clone(), relay_map_a)
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let held = server.held_relay_status();
+                if held.len() == 2 && held.iter().all(|s| s.is_connected()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .anyerr()?;
+
+        let task = tokio::spawn({
+            let server = server.clone();
+            async move {
+                let Some(conn) = server.accept().await else {
+                    n0_error::bail_any!("Expected an incoming connection");
+                };
+                let conn = conn.await.anyerr()?;
+                let (mut send, mut recv) = conn.accept_bi().await.anyerr()?;
+                let data = recv.read_to_end(1000).await.anyerr()?;
+                send.write_all(&data).await.anyerr()?;
+                send.finish().anyerr()?;
+                conn.closed().await;
+                Ok::<_, Error>(())
+            }
+        });
+
+        // The client knows only the relay that is not the server's home.
+        let client = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(other_map))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?;
+        let addr = EndpointAddr::new(server.id()).with_relay_url(other);
+        let conn = tokio::time::timeout(Duration::from_secs(10), client.connect(addr, TEST_ALPN))
+            .await
+            .anyerr()??;
+        let (mut send, mut recv) = conn.open_bi().await.anyerr()?;
+        send.write_all(b"held").await.anyerr()?;
+        send.finish().anyerr()?;
+        let data = recv.read_to_end(1000).await.anyerr()?;
+        conn.close(0u32.into(), b"bye!");
+        assert_eq!(&data, b"held");
+
+        task.await.anyerr()??;
+        client.close().await;
+        server.close().await;
         Ok(())
     }
 
