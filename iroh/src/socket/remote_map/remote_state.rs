@@ -65,6 +65,13 @@ const GOOD_ENOUGH_LATENCY: Duration = Duration::from_millis(10);
 /// Even if we have some non-relay route that works.
 const UPGRADE_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Kong patch: how often the path selector is asked to re-evaluate the paths.
+const RESELECT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Kong patch: how often a relay or custom road with no open path is opened
+/// again, so a road that comes back is measured again.
+const ROAD_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
 /// The time after which an idle [`RemoteStateActor`] stops.
 ///
 /// The actor only enters the idle state if no connections are active and no inbox senders exist
@@ -251,6 +258,13 @@ impl RemoteStateActor {
         let check_connections = time::interval(UPGRADE_INTERVAL);
         n0_future::pin!(check_connections);
 
+        // Kong patch: the path selector measures loss and RTT over time, so it
+        // is asked again every second, not only when a path opens or closes.
+        let reselect = time::interval(RESELECT_INTERVAL);
+        n0_future::pin!(reselect);
+        let road_retry = time::interval(ROAD_RETRY_INTERVAL);
+        n0_future::pin!(road_retry);
+
         loop {
             let scheduled_path_open = match self.state.scheduled_open_path {
                 Some(when) => MaybeFuture::Some(time::sleep_until(when)),
@@ -316,9 +330,17 @@ impl RemoteStateActor {
                 }
                 Some(item) = maybe_next(self.state.address_lookup_stream.as_mut()), if self.state.address_lookup_stream.is_some() => {
                     self.state.handle_address_lookup_item(item);
+                    self.open_measured_roads();
                 }
                 _ = check_connections.tick() => {
                     self.check_connections();
+                }
+                _ = reselect.tick(), if !self.connections.is_empty() => {
+                    self.ping_all_paths();
+                    self.select_path();
+                }
+                _ = road_retry.tick(), if !self.connections.is_empty() => {
+                    self.open_measured_roads();
                 }
                 _ = &mut idle_timeout => {
                     if self.is_idle(&inbox) {
@@ -366,6 +388,7 @@ impl RemoteStateActor {
             }
             RemoteStateMessage::ResolveRemote(addrs, tx) => {
                 self.state.handle_msg_resolve_remote(addrs, tx);
+                self.open_measured_roads();
             }
             RemoteStateMessage::RemoteInfo(tx) => {
                 let addrs = self.state.paths.to_remote_addrs();
@@ -423,29 +446,12 @@ impl RemoteStateActor {
         // Store PathId(0), set path_status and select best path, check if holepunching
         // is needed.
         if let Some(path) = conn.path(PathId::ZERO) {
-            let path_remote = self
-                .state
+            self.state
                 .register_and_configure_path(conn_id, conn_state, &path);
-
-            if let Some(path_remote) = path_remote
-                && !path_remote.is_relay()
-                && conn.side().is_client()
-            {
-                // We may have raced this with a relay address.  Try and add any
-                // relay addresses we have back.
-                let relays = self
-                    .state
-                    .paths
-                    .addrs()
-                    .filter(|addr| addr.is_relay())
-                    .map(|addr| transports::FourTuple::from_remote(addr.clone()))
-                    .collect::<Vec<_>>();
-                for open_addr in relays {
-                    self.state
-                        .open_path_on_conn(conn_id, conn_state, &conn, &open_addr);
-                }
-            }
         }
+        // Kong patch: every relay and custom road opens as a path beside the
+        // first one, not only relays after a direct first path.
+        self.open_measured_roads();
         self.trigger_holepunching();
         self.select_path();
         tx.send(path_state_receiver).ok();
@@ -737,6 +743,62 @@ impl RemoteStateActor {
 
             // Record the new selected path in the path watcher.
             conn_state.path_state.record_selected(&selected);
+        }
+    }
+
+    /// Kong patch: probes every open path once a second, from both sides.
+    ///
+    /// Each side sends data on the path it selected, so the two directions may
+    /// use different paths. noq's per-path keepalive restarts whenever a packet
+    /// arrives on the path, so the side receiving data on a path would never
+    /// send on it, and the other side would hear nothing there: its selector
+    /// would call the path dead and noq would idle it out while it carries all
+    /// of that side's traffic. An explicit ping keeps every path heard in both
+    /// directions.
+    fn ping_all_paths(&self) {
+        for conn_state in self.connections.values() {
+            let Some(conn) = conn_state.handle.upgrade() else {
+                continue;
+            };
+            for path_id in conn_state.paths.keys() {
+                if let Some(path) = conn.path(*path_id) {
+                    path.ping().ok();
+                }
+            }
+        }
+    }
+
+    /// Kong patch: keeps every relay and custom road the remote is known on
+    /// open as a path on each client connection, so the path selector measures
+    /// them all and moves traffic between them inside the connection. Direct
+    /// (IP) paths are found by holepunching as before.
+    fn open_measured_roads(&mut self) {
+        let roads = self
+            .state
+            .paths
+            .addrs()
+            .filter(|addr| !matches!(addr, transports::Addr::Ip(_)))
+            .cloned()
+            .collect::<Vec<_>>();
+        if roads.is_empty() {
+            return;
+        }
+        for (conn_id, conn_state) in self.connections.iter() {
+            let Some(conn) = conn_state.handle.upgrade() else {
+                continue;
+            };
+            if conn.side().is_server() {
+                continue;
+            }
+            for road in &roads {
+                // A path is the same road whatever local address it reports.
+                if conn_state.paths.values().any(|p| p.remote() == *road) {
+                    continue;
+                }
+                let open = transports::FourTuple::from_remote(road.clone());
+                self.state
+                    .open_path_on_conn(*conn_id, conn_state, &conn, &open);
+            }
         }
     }
 
@@ -1108,10 +1170,12 @@ impl State {
 
     /// Returns the current set of local direct addresses.
     fn local_candidates(&mut self) -> BTreeSet<SocketAddr> {
+        // Kong patch: tailnet and proxy addresses are never direct candidates.
         self.local_direct_addrs
             .get()
             .iter()
             .map(|d| d.addr)
+            .filter(crate::socket::kong::is_direct_candidate)
             .collect()
     }
 }
