@@ -326,7 +326,7 @@ impl IpSender {
         transmit: &Transmit<'_>,
     ) -> Poll<io::Result<()>> {
         // Kong patch: fault injection for Kong's mesh tests; unset in production.
-        match crate::socket::kong::judge_ip_packet(dst) {
+        match crate::socket::kong::judge_ip_packet(dst, transmit.contents.len()) {
             crate::socket::kong::SendVerdict::Pass => {}
             crate::socket::kong::SendVerdict::Drop => return Poll::Ready(Ok(())),
             crate::socket::kong::SendVerdict::Delay(delay) => {

@@ -55,7 +55,8 @@ pub enum SendVerdict {
     Delay(std::time::Duration),
 }
 
-type SendFilter = Arc<dyn Fn(SocketAddr) -> SendVerdict + Send + Sync>;
+/// Asked with the destination and the size in bytes of one send.
+type SendFilter = Arc<dyn Fn(SocketAddr, usize) -> SendVerdict + Send + Sync>;
 
 static SEND_FILTER: RwLock<Option<SendFilter>> = RwLock::new(None);
 static SEND_FILTER_SET: AtomicBool = AtomicBool::new(false);
@@ -69,12 +70,12 @@ pub fn set_ip_send_filter(filter: Option<SendFilter>) {
     *slot = filter;
 }
 
-pub(crate) fn judge_ip_packet(dst: SocketAddr) -> SendVerdict {
+pub(crate) fn judge_ip_packet(dst: SocketAddr, len: usize) -> SendVerdict {
     if !SEND_FILTER_SET.load(Ordering::Acquire) {
         return SendVerdict::Pass;
     }
     match SEND_FILTER.read().expect("poisoned").as_ref() {
-        Some(f) => f(dst),
+        Some(f) => f(dst, len),
         None => SendVerdict::Pass,
     }
 }
