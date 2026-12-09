@@ -1,4 +1,4 @@
-//! Kong patches to iroh 1.5.0. See `third_party/iroh/KONG-PATCHES.md`.
+//! Kong patches to iroh 1.5.0. See `KONG-PATCHES.md` at the root of this repository.
 //!
 //! - The physical interfaces direct sockets use: one socket per interface,
 //!   each pinned to it, so the link never enters a VPN, a proxy's TUN or the
