@@ -1513,6 +1513,17 @@ impl<'a> PathSelectionData<'a> {
         self.network_path
     }
 
+    /// Kong patch: which connection, and which path on it, this candidate
+    /// is. A network path appears once per connection to the remote, and
+    /// each one's counters run on their own. None for test data.
+    pub fn path_key(&self) -> Option<(usize, PathId)> {
+        match &self.source {
+            StatsSource::Live { path_id, conn } => Some((conn.stable_id(), *path_id)),
+            #[cfg(test)]
+            StatsSource::Test(_) => None,
+        }
+    }
+
     /// Returns path statistics if available.
     pub fn stats(&self) -> Option<PathStats> {
         match &self.source {
