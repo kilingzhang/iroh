@@ -120,9 +120,11 @@ pub use self::{
 use crate::socket::transports::IpConfig;
 use crate::socket::transports::TransportConfig;
 pub use crate::{net_report::NetReportConfig, portmapper::PortmapperConfig};
-// Kong patch: socket hook and the address ranges that are never direct paths.
+// Kong patch: the physical interfaces direct sockets use, and the address
+// ranges that are never direct paths.
 pub use crate::socket::kong::{
-    SendVerdict, is_excluded_direct_ip, set_ip_send_filter, set_ip_socket_configurator,
+    DirectInterface, DirectInterfaces, SendVerdict, interface_for, is_excluded_direct_ip,
+    set_ip_send_filter,
 };
 
 /// Builder for [`Endpoint`].
@@ -155,6 +157,8 @@ pub struct Builder {
     net_report_config: NetReportConfig,
     crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
     configured_addrs: BTreeSet<SocketAddr>,
+    #[cfg(not(wasm_browser))]
+    direct_interfaces: Option<Arc<dyn DirectInterfaces>>,
 }
 
 impl From<RelayMode> for Option<TransportConfig> {
@@ -224,6 +228,8 @@ impl Builder {
             net_report_config: Default::default(),
             crypto_provider: None,
             configured_addrs: Default::default(),
+            #[cfg(not(wasm_browser))]
+            direct_interfaces: None,
         }
     }
 
@@ -291,6 +297,8 @@ impl Builder {
             net_report_config: self.net_report_config,
             static_config,
             configured_addrs: self.configured_addrs,
+            #[cfg(not(wasm_browser))]
+            direct_interfaces: self.direct_interfaces,
         };
 
         let inner = socket::EndpointInner::bind(sock_opts)
@@ -508,6 +516,15 @@ impl Builder {
             }
         }
         Ok(self)
+    }
+
+    /// Kong patch: keeps the direct sockets on the physical interfaces
+    /// `interfaces` lists, one socket per interface, each pinned to it. See
+    /// [`DirectInterfaces`].
+    #[cfg(not(wasm_browser))]
+    pub fn direct_interfaces(mut self, interfaces: Arc<dyn DirectInterfaces>) -> Self {
+        self.direct_interfaces = Some(interfaces);
+        self
     }
 
     /// Removes all IP based transports.

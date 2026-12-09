@@ -34,6 +34,8 @@ use custom::{CustomEndpoint, CustomSender, CustomTransport};
 #[cfg(not(wasm_browser))]
 pub(crate) use self::ip::Config as IpConfig;
 #[cfg(not(wasm_browser))]
+pub(crate) use self::ip::InterfaceSockets;
+#[cfg(not(wasm_browser))]
 use self::ip::{IpNetworkChangeSender, IpTransports, IpTransportsSender};
 pub(crate) use self::relay::{
     HomeRelayWatch, RelayActorConfig, RelayConnectionFailure, RelayConnectionState, RelayTransport,
@@ -187,6 +189,9 @@ impl Transports {
     /// Binds the  transports.
     pub(crate) fn bind(
         configs: &[TransportConfig],
+        #[cfg(not(wasm_browser))] direct_interfaces: Option<
+            &Arc<dyn crate::socket::kong::DirectInterfaces>,
+        >,
         relay_actor_config: RelayActorConfig,
         metrics: &EndpointMetrics,
         shutdown_token: CancellationToken,
@@ -220,7 +225,7 @@ impl Transports {
             ip_configs
         };
         #[cfg(not(wasm_browser))]
-        let ip = IpTransports::bind(ip_configs.into_iter(), metrics)?;
+        let ip = IpTransports::bind(ip_configs.into_iter(), metrics, direct_interfaces)?;
 
         let relay = configs
             .iter()
@@ -410,6 +415,12 @@ impl Transports {
                 .map(|(relay_url, endpoint_id)| Addr::Relay(relay_url, endpoint_id));
             custom.chain(relays).collect()
         })
+    }
+
+    /// Kong patch: the physical-interface socket sets of the IP transports.
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn ip_interfaces(&self) -> Vec<Arc<InterfaceSockets>> {
+        self.ip.interfaces()
     }
 
     /// Returns the bound addresses for IP based transports
@@ -1327,7 +1338,7 @@ mod tests {
             let (sender, receiver) = RelaySender::channel(capacity);
             let sender = TransportsSender {
                 #[cfg(not(wasm_browser))]
-                ip: IpTransports::bind(ip_configs, &EndpointMetrics::default())
+                ip: IpTransports::bind(ip_configs, &EndpointMetrics::default(), None)
                     .expect("test transports must bind")
                     .create_sender(),
                 relay: vec![sender],
@@ -1487,7 +1498,7 @@ mod tests {
         let metrics = EndpointMetrics::default();
         Transports {
             #[cfg(not(wasm_browser))]
-            ip: ip::IpTransports::bind(std::iter::empty(), &metrics).unwrap(),
+            ip: ip::IpTransports::bind(std::iter::empty(), &metrics, None).unwrap(),
             relay: Vec::new(),
             custom,
             poll_recv_counter: 0,

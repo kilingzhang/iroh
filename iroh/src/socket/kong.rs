@@ -1,8 +1,9 @@
 //! Kong patches to iroh 1.5.0. See `third_party/iroh/KONG-PATCHES.md`.
 //!
-//! - A hook that configures every IP transport socket before it is bound,
-//!   including the rebinds after a major network change, so Kong can pin
-//!   direct sockets to the physical interface on every platform.
+//! - The physical interfaces direct sockets use: one socket per interface,
+//!   each pinned to it, so the link never enters a VPN, a proxy's TUN or the
+//!   Tailscale interface, and reaches devices on every network the computer
+//!   is on.
 //! - Address ranges that are never direct candidates: the tailnet
 //!   (100.64.0.0/10, fd7a:115c:a1e0::/48) and local proxy fake IPs
 //!   (198.18.0.0/15). Traffic to a tailnet peer travels on Kong's own tailnet
@@ -17,31 +18,70 @@ use std::{
     },
 };
 
-use netwatch::{BindOptions, IpFamily, SocketRef};
+use ipnet::IpNet;
+use netwatch::{IpFamily, SocketRef};
 
-type Configurator = Arc<dyn Fn(SocketRef<'_>, IpFamily) -> io::Result<()> + Send + Sync>;
-
-static CONFIGURATOR: RwLock<Option<Configurator>> = RwLock::new(None);
-
-/// Sets the hook run on every IP transport socket just before it is bound.
-///
-/// Endpoints bound after this call use it; it also applies to the rebinds of
-/// sockets of endpoints bound earlier.
-pub fn set_ip_socket_configurator(
-    configure: impl Fn(SocketRef<'_>, IpFamily) -> io::Result<()> + Send + Sync + 'static,
-) {
-    *CONFIGURATOR.write().expect("poisoned") = Some(Arc::new(configure));
+/// One physical interface direct sockets may use, with its networks of one
+/// address family.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectInterface {
+    /// The OS interface index.
+    pub index: u32,
+    /// Its addresses of the family asked for, with their prefix lengths.
+    pub nets: Vec<IpNet>,
 }
 
-/// Bind options carrying the configurator, looked up at every bind.
-pub(crate) fn bind_options() -> BindOptions {
-    BindOptions::new().configure_socket(|socket, family| {
-        let configure = CONFIGURATOR.read().expect("poisoned").clone();
-        match configure {
-            Some(f) => f(socket, family),
-            None => Ok(()),
+/// The physical interfaces an endpoint's direct sockets use.
+///
+/// With it set (see [`crate::endpoint::Builder::direct_interfaces`]), each
+/// IP transport bound to the unspecified address keeps one socket per listed
+/// interface, each pinned to its interface. The first interface listed, the
+/// one that reaches the internet, gets the transport's own socket; every
+/// other one gets a socket of its own. A packet leaves from the interface
+/// whose address it is sent from, else from the one whose network holds its
+/// destination, else from the first. Each interface's addresses are offered
+/// with its own socket's port. The interfaces are listed again at every
+/// rebind after a major network change.
+pub trait DirectInterfaces: Send + Sync + std::fmt::Debug + 'static {
+    /// The interfaces with addresses of `family`, the one that reaches the
+    /// internet first.
+    fn list(&self, family: IpFamily) -> Vec<DirectInterface>;
+
+    /// Pins `socket` to the interface `index`, before it is bound. An error
+    /// fails the bind.
+    fn pin(&self, socket: SocketRef<'_>, family: IpFamily, index: u32) -> io::Result<()>;
+}
+
+/// Which of `interfaces`, the one that reaches the internet first, a packet
+/// from `src` to `dst` leaves on, as an index into them.
+///
+/// A packet sent from an address leaves on the interface holding it. One
+/// without a source leaves on the interface whose network holds the
+/// destination most narrowly, the first interface winning a tie. Every other
+/// packet leaves on the first.
+pub fn interface_for(interfaces: &[DirectInterface], src: Option<IpAddr>, dst: IpAddr) -> usize {
+    if let Some(src) = src {
+        let src = src.to_canonical();
+        return interfaces
+            .iter()
+            .position(|i| i.nets.iter().any(|n| n.addr() == src))
+            .unwrap_or(0);
+    }
+    let dst = dst.to_canonical();
+    let mut best: Option<(u8, usize)> = None;
+    for (k, i) in interfaces.iter().enumerate() {
+        if let Some(p) = i
+            .nets
+            .iter()
+            .filter(|n| n.contains(&dst))
+            .map(|n| n.prefix_len())
+            .max()
+            && best.is_none_or(|(b, _)| p > b)
+        {
+            best = Some((p, k));
         }
-    })
+    }
+    best.map_or(0, |(_, k)| k)
 }
 
 /// What the send filter does with one IP packet.
