@@ -659,7 +659,7 @@ impl RemoteStateActor {
     fn select_path(&mut self) {
         let current_path = self.state.selected_path.as_ref();
         let selected_addr = {
-            let ctx = PathSelectionContext::new(current_path, &self.connections);
+            let ctx = PathSelectionContext::new(current_path, &self.connections, self.state.endpoint_id);
             self.state.path_selector.select(&ctx).selected().cloned()
         };
 
@@ -1373,6 +1373,8 @@ impl ConnectionState {
 pub struct PathSelectionContext<'a> {
     current: Option<&'a transports::FourTuple>,
     source: PathsSource<'a>,
+    /// Kong patch: the remote endpoint the paths lead to.
+    remote: Option<EndpointId>,
 }
 
 /// Either a reference to live connection state, or a synthesized list of paths
@@ -1389,10 +1391,12 @@ impl<'a> PathSelectionContext<'a> {
     fn new(
         current: Option<&'a transports::FourTuple>,
         connections: &'a FxHashMap<ConnId, ConnectionState>,
+        remote: EndpointId,
     ) -> Self {
         Self {
             current,
             source: PathsSource::Live(connections),
+            remote: Some(remote),
         }
     }
 
@@ -1405,12 +1409,20 @@ impl<'a> PathSelectionContext<'a> {
         Self {
             current,
             source: PathsSource::Test(paths),
+            remote: None,
         }
     }
 
     /// The path currently considered the preferred path to the remote endpoint, if any.
     pub fn current(&self) -> Option<&transports::FourTuple> {
         self.current
+    }
+
+    /// Kong patch: the remote endpoint the paths lead to. One selector serves
+    /// every remote of an endpoint, and keeps what it knows per remote. None
+    /// for test data.
+    pub fn remote_id(&self) -> Option<EndpointId> {
+        self.remote
     }
 
     /// Iterator over candidate paths.
