@@ -22,7 +22,7 @@ use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use tracing::{Instrument, Level, Span, debug, error, event, info_span, instrument, trace, warn};
+use tracing::{Instrument, Level, Span, debug, event, info_span, instrument, trace, warn};
 
 use self::path_state::RemotePathState;
 pub(crate) use self::path_watcher::PathStateReceiver;
@@ -684,7 +684,6 @@ impl RemoteStateActor {
     /// Propagates a change of [`State::selected_path`] to noq.
     ///
     /// Iterates over all connections and applies the selected path as follows:
-    /// - Closes non-selected IP paths (but keeps one IP path open still)
     /// - Sets all non-selected paths to [`PathStatus::Backup`]
     /// - Opens the selected path if it does not exist on the connection
     /// - Sets the selected path to [`PathStatus::Available`]
@@ -710,31 +709,12 @@ impl RemoteStateActor {
                     continue;
                 };
 
-                // Closes redundant IP paths so that at most one remains per connection.
-                //
-                // Relay and custom paths are kept open. Only the client closes paths,
-                // to avoid the client and server independently closing different paths
-                // and racing to abandon the last one.
-                if conn.side().is_client()
-                    && path_fourtuple.is_ip()
-                    && path_fourtuple != &selected
-                    && conn_state.paths.values().filter(|a| a.is_ip()).count() > 1
-                {
-                    trace!(?path_fourtuple, %conn_id, %path_id, "closing direct path");
-                    match path.close() {
-                        Err(noq_proto::ClosePathError::MultipathNotNegotiated) => {
-                            error!("multipath not negotiated");
-                        }
-                        Err(noq_proto::ClosePathError::LastOpenPath) => {
-                            error!("could not close last open path");
-                        }
-                        Err(noq_proto::ClosePathError::ClosedPath) => {
-                            // We already closed this.
-                        }
-                        Ok(()) => {}
-                    }
-                    continue;
-                }
+                // Kong patch: every open IP path stays open. Upstream closed all but
+                // the selected one, so a second direct path (the LAN beside a public
+                // address) was closed within a second of opening, before Kong's
+                // selector, which moves only after 10 s of a path being cheaper,
+                // could ever choose it. A path that stops answering is abandoned by
+                // its own idle timeout.
 
                 // Set path status: The selected path becomes Available, all other paths
                 // become Backup.
