@@ -197,6 +197,10 @@ pub(crate) struct Options {
 
     /// Explicitly configured external addresses to advertise.
     pub(crate) configured_addrs: BTreeSet<SocketAddr>,
+
+    /// Kong patch: the physical interfaces direct sockets use.
+    #[cfg(not(wasm_browser))]
+    pub(crate) direct_interfaces: Option<Arc<dyn kong::DirectInterfaces>>,
 }
 
 /// Inner state for an iroh [`crate::Endpoint`].
@@ -363,6 +367,9 @@ pub(crate) struct Socket {
     /// Currently bound IP addresses of all sockets
     #[cfg(not(wasm_browser))]
     ip_bind_addrs: Vec<SocketAddr>,
+    /// Kong patch: the IP transports' sockets on the physical interfaces.
+    #[cfg(not(wasm_browser))]
+    ip_interfaces: Vec<Arc<transports::InterfaceSockets>>,
     /// The DNS resolver to be used in this socket.
     #[cfg(not(wasm_browser))]
     dns_resolver: DnsResolver,
@@ -890,6 +897,8 @@ impl EndpointInner {
             net_report_config,
             static_config,
             configured_addrs,
+            #[cfg(not(wasm_browser))]
+            direct_interfaces,
         } = opts;
 
         let address_lookup =
@@ -937,6 +946,8 @@ impl EndpointInner {
 
         let transports = Transports::bind(
             &transport_configs,
+            #[cfg(not(wasm_browser))]
+            direct_interfaces.as_ref(),
             relay_actor_config,
             &metrics,
             shutdown_token.child_token(),
@@ -1003,6 +1014,8 @@ impl EndpointInner {
             home_relay_watch,
             #[cfg(not(wasm_browser))]
             ip_bind_addrs: transports.ip_bind_addrs(),
+            #[cfg(not(wasm_browser))]
+            ip_interfaces: transports.ip_interfaces(),
             tls_config: tls_config.clone(),
             proxy_url: proxy_url.clone(),
             hooks,
@@ -1920,9 +1933,28 @@ impl Actor {
             .zip(self.sock.ip_local_addrs())
             .collect();
 
+        // Kong patch: with a socket on each physical interface, each
+        // interface's addresses are offered with its own socket's port, and
+        // no other interface's addresses for that family.
+        let mut interfaces_v4 = false;
+        let mut interfaces_v6 = false;
+        for set in &self.sock.ip_interfaces {
+            let Some(list) = set.local_addrs() else {
+                continue;
+            };
+            match set.family() {
+                netwatch::IpFamily::V4 => interfaces_v4 = true,
+                netwatch::IpFamily::V6 => interfaces_v6 = true,
+            }
+            for addr in list {
+                let flags = find_flags(&netmon_state, addr.ip());
+                addrs.entry(addr).or_insert((DirectAddrType::Local, flags));
+            }
+        }
+
         // Do we listen on any IPv4 unspecified address?
         let has_ipv4_unspecified = local_addrs.iter().find_map(|(_, a)| {
-            if a.is_ipv4() && a.ip().is_unspecified() {
+            if a.is_ipv4() && a.ip().is_unspecified() && !interfaces_v4 {
                 Some(a.port())
             } else {
                 None
@@ -1930,7 +1962,7 @@ impl Actor {
         });
         // Do we listen on any IPv6 unspecified address?
         let has_ipv6_unspecified = local_addrs.iter().find_map(|(_, a)| {
-            if a.is_ipv6() && a.ip().is_unspecified() {
+            if a.is_ipv6() && a.ip().is_unspecified() && !interfaces_v6 {
                 Some(a.port())
             } else {
                 None
@@ -2198,6 +2230,7 @@ mod tests {
             net_report_config: Default::default(),
             static_config,
             configured_addrs: Default::default(),
+            direct_interfaces: None,
         }
     }
 
@@ -2614,6 +2647,7 @@ mod tests {
             net_report_config: Default::default(),
             static_config,
             configured_addrs: Default::default(),
+            direct_interfaces: None,
         };
         let sock = EndpointInner::bind(opts).await?;
         Ok(sock)
