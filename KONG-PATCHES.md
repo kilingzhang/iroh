@@ -1,6 +1,6 @@
-# Kong patches to iroh 1.5.0
+# Kong patches to iroh 1.6.0
 
-Branch `kong-1.5` is upstream `v1.5.0` plus the commits above it, one
+Branch `kong-1.6` is upstream `v1.6.0` plus the commits above it, one
 change at a time. Kong's network crate (`internal/irohp2p/rust` in the Kong
 repository) builds against it through `[patch.crates-io]`, with the commit
 it uses pinned in `Cargo.toml` and `Cargo.lock`. The list below describes
@@ -10,13 +10,14 @@ change.
 ## Keeping it
 
 - **Never move what Kong pins.** Every commit Kong uses is tagged
-  `kong-1.5.N`. Do not force-push `kong-1.5` and do not delete a tag: an old
-  Kong release must still build.
-- **Change a patch**: commit on `kong-1.5`, push, tag the new head
-  `kong-1.5.<N+1>`, then bump the pin in Kong. Push the fork before the
+  `kong-1.6.N`. Do not force-push `kong-1.6` or the older `kong-1.5`, and do
+  not delete a tag: Kong releases built on 1.5.0 still pin `kong-1.5`, and an
+  old Kong release must still build.
+- **Change a patch**: commit on `kong-1.6`, push, tag the new head
+  `kong-1.6.<N+1>`, then bump the pin in Kong. Push the fork before the
   Kong commit that pins it.
 - **Upgrade to a new upstream release** (`git fetch upstream --tags`): start
-  `kong-<new version>` from the new tag and `git cherry-pick v1.5.0..kong-1.5`,
+  `kong-<new version>` from the new tag and `git cherry-pick v1.6.0..kong-1.6`,
   resolving conflicts patch by patch. A patch upstream has since made
   unnecessary drops out here, and a conflict shows a patch that no longer
   fits. Build and run the mesh gate in Kong, tag `kong-<new version>.1`, then
