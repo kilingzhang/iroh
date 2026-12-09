@@ -120,6 +120,10 @@ pub use self::{
 use crate::socket::transports::IpConfig;
 use crate::socket::transports::TransportConfig;
 pub use crate::{net_report::NetReportConfig, portmapper::PortmapperConfig};
+// Kong patch: socket hook and the address ranges that are never direct paths.
+pub use crate::socket::kong::{
+    SendVerdict, is_excluded_direct_ip, set_ip_send_filter, set_ip_socket_configurator,
+};
 
 /// Builder for [`Endpoint`].
 ///

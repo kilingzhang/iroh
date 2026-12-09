@@ -89,6 +89,7 @@ use crate::{
 mod metrics;
 
 pub(crate) mod biased_rtt_path_selector;
+pub(crate) mod kong;
 pub(crate) mod concurrent_read_map;
 pub(crate) mod mapped_addrs;
 pub(crate) mod remote_map;

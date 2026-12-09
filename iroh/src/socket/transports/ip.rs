@@ -171,7 +171,8 @@ impl IpTransport {
     pub(crate) fn bind(config: Config, metrics: Arc<SocketMetrics>) -> io::Result<Self> {
         let addr: SocketAddr = config.into();
         debug!(?addr, "binding");
-        let socket = netwatch::UdpSocket::bind_full(addr).inspect_err(|err| {
+        // Kong patch: every bind, rebinds included, runs Kong's socket hook.
+        let socket = netwatch::UdpSocket::bind_with(addr, crate::socket::kong::bind_options()).inspect_err(|err| {
             debug!(%addr, "failed to bind: {err:#}");
         })?;
         let local_addr = socket.local_addr()?;
@@ -324,6 +325,29 @@ impl IpSender {
         src: Option<IpAddr>,
         transmit: &Transmit<'_>,
     ) -> Poll<io::Result<()>> {
+        // Kong patch: fault injection for Kong's mesh tests; unset in production.
+        match crate::socket::kong::judge_ip_packet(dst) {
+            crate::socket::kong::SendVerdict::Pass => {}
+            crate::socket::kong::SendVerdict::Drop => return Poll::Ready(Ok(())),
+            crate::socket::kong::SendVerdict::Delay(delay) => {
+                let sender = self.sender.clone();
+                let contents = transmit.contents.to_vec();
+                let segment_size = transmit.segment_size;
+                let ecn = transmit.ecn;
+                let destination = Self::canonical_addr(dst);
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = sender.try_send(&noq_udp::Transmit {
+                        destination,
+                        ecn,
+                        contents: &contents,
+                        segment_size,
+                        src_ip: src,
+                    });
+                });
+                return Poll::Ready(Ok(()));
+            }
+        }
         let total_bytes = transmit.contents.len() as u64;
         let res = Pin::new(&mut self.sender).poll_send(
             &noq_udp::Transmit {
