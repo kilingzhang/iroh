@@ -78,7 +78,7 @@ use crate::{
     socket::{
         concurrent_read_map::ReadOnlyMap,
         remote_map::{MappedAddrs, PathSelector, PathStateReceiver, RemoteInfo},
-        transports::{HomeRelayWatch, HomeRelayWatcher},
+        transports::{HeldRelays, HomeRelayWatch, HomeRelayWatcher},
     },
     tls::{
         self,
@@ -204,6 +204,9 @@ pub(crate) struct Options {
     /// Kong patch: the physical interfaces direct sockets use.
     #[cfg(not(wasm_browser))]
     pub(crate) direct_interfaces: Option<Arc<dyn kong::DirectInterfaces>>,
+
+    /// Kong patch: the relays held like the home relay.
+    pub(crate) held_relays: Vec<RelayUrl>,
 }
 
 /// Inner state for an iroh [`crate::Endpoint`].
@@ -367,6 +370,8 @@ pub(crate) struct Socket {
     /// Local addresses
     local_addrs_watch: LocalAddrsWatch,
     home_relay_watch: HomeRelayWatcher,
+    /// Kong patch: the relays held like the home relay, and their states.
+    held_relays: HeldRelays,
     /// Currently bound IP addresses of all sockets
     #[cfg(not(wasm_browser))]
     ip_bind_addrs: Vec<SocketAddr>,
@@ -515,6 +520,11 @@ impl Socket {
 
     pub(crate) fn home_relay_status(&self) -> impl Watcher<Value = Vec<RelayStatus>> + use<> {
         self.home_relay_watch.clone()
+    }
+
+    /// Kong patch: the connection state of every held relay.
+    pub(crate) fn held_relay_status(&self) -> Vec<RelayStatus> {
+        self.held_relays.statuses()
     }
 
     /// Stores a new set of direct addresses.
@@ -903,7 +913,9 @@ impl EndpointInner {
             configured_addrs,
             #[cfg(not(wasm_browser))]
             direct_interfaces,
+            held_relays,
         } = opts;
+        let held_relays = HeldRelays::new(held_relays);
 
         let address_lookup =
             address_lookup::AddressLookupServices::with_metrics(metrics.address_lookup.clone());
@@ -944,6 +956,7 @@ impl EndpointInner {
             tls_config: tls_config.clone(),
             metrics: metrics.socket.clone(),
             relay_map: relay_map.clone(),
+            held: held_relays.clone(),
         };
 
         let shutdown_state = ShutdownState::default();
@@ -1017,6 +1030,7 @@ impl EndpointInner {
             metrics: metrics.clone(),
             local_addrs_watch: transports.local_addrs_watch(),
             home_relay_watch,
+            held_relays,
             #[cfg(not(wasm_browser))]
             ip_bind_addrs: transports.ip_bind_addrs(),
             #[cfg(not(wasm_browser))]
@@ -2247,6 +2261,7 @@ mod tests {
             static_config,
             configured_addrs: Default::default(),
             direct_interfaces: None,
+            held_relays: Vec::new(),
         }
     }
 
@@ -2665,6 +2680,7 @@ mod tests {
             static_config,
             configured_addrs: Default::default(),
             direct_interfaces: None,
+            held_relays: Vec::new(),
         };
         let sock = EndpointInner::bind(opts).await?;
         Ok(sock)

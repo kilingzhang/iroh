@@ -38,7 +38,8 @@ pub(crate) use self::ip::InterfaceSockets;
 #[cfg(not(wasm_browser))]
 use self::ip::{IpNetworkChangeSender, IpTransports, IpTransportsSender};
 pub(crate) use self::relay::{
-    HomeRelayWatch, RelayActorConfig, RelayConnectionFailure, RelayConnectionState, RelayTransport,
+    HeldRelays, HomeRelayWatch, RelayActorConfig, RelayConnectionFailure, RelayConnectionState,
+    RelayTransport,
 };
 
 /// How many times all transports may error on `poll_recv` before we give up.
